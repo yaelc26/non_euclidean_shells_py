@@ -1,0 +1,1 @@
+"""NonEuclidean shell FEM (Python)."""

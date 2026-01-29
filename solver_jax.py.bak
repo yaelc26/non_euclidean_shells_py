@@ -1,0 +1,245 @@
+from __future__ import annotations
+import numpy as np
+
+def solve_lbfgs_jax(uv, tri, neigh, settings, preferred, fixed_flags, out_dir):
+    '''
+    Full minimization using JAX autodiff + SciPy L-BFGS-B.
+    Variables are 3D vertex positions X (N,3). UV coordinates are fixed.
+    '''
+    import os
+    import jax
+    import jax.numpy as jnp
+    from scipy.optimize import minimize
+    from .geometry import face_Ainv, face_uv_centers
+    from .expressions import make_jax_expr
+
+    os.makedirs(out_dir, exist_ok=True)
+
+    N = uv.shape[0]
+    F = tri.shape[0]
+
+    # Precompute constants (numpy) -> transfer to jax
+    centers = face_uv_centers(uv, tri, settings.periodic_v, settings.v_period)  # (F,2)
+    Ainv = face_Ainv(uv, tri, settings.periodic_v, settings.v_period)          # (F,3,3)
+
+    # Evaluate preferred tensors at face centers (already computed outside usually, but keep here robust)
+    abar = jnp.asarray(preferred['abar']).T.reshape((F,2,2))
+    bbar = jnp.asarray(preferred['bbar']).T.reshape((F,2,2))
+    gamma_bar = jnp.asarray(preferred['gamma']).T.reshape((F,2,2,2))  # k,i,j
+
+    # Material parameters as constants (can be expressions later)
+    E = float(settings.E)
+    nu = float(settings.nu)
+    thickness = float(settings.thickness)
+
+    lam = E*nu/(1.0 - nu*nu + 1e-30)
+    mu  = E/(2.0*(1.0+nu) + 1e-30)
+
+    eta = float(settings.eta)
+    lamG = float(settings.lambdaG)
+    muG  = float(settings.muG)
+
+    adjust1 = float(settings.thickness_adjust)
+    adjust2 = float(settings.metric_adjust)
+    adjust3 = float(settings.connection_adjust)
+
+    invAdjust2_6 = 1.0/(adjust2**6 + 1e-30)
+
+    # reference area per face (same as C++: 0.5*sqrt(det(abar))*|du x dv|)
+    # compute |du x dv| in uv-plane:
+    uv_tri = uv[tri].copy()
+    if settings.periodic_v:
+        v = uv_tri[:,:,1]
+        v0 = v[:,0:1]
+        dv = v - v0
+        dv = (dv + 0.5*settings.v_period) % settings.v_period - 0.5*settings.v_period
+        uv_tri[:,:,1] = v0 + dv
+    e12 = uv_tri[:,1,:] - uv_tri[:,0,:]
+    e31 = uv_tri[:,0,:] - uv_tri[:,2,:]
+    cross_uv = np.abs(e12[:,0]*e31[:,1] - e12[:,1]*e31[:,0])
+    det_abar = np.linalg.det(np.asarray(abar))
+    area_ref = 0.5*np.sqrt(np.maximum(det_abar, 0.0))*cross_uv
+    area_ref = jnp.asarray(area_ref)
+
+    neigh_j = jnp.asarray(neigh)  # (F,3) ints, -1 for boundary
+
+    centers_j = jnp.asarray(centers)
+    Ainv_j = jnp.asarray(Ainv)
+
+    # Build embedding initial guess from expressions in settings.embed at vertex uv
+    fx = make_jax_expr(settings.embed[0])
+    fy = make_jax_expr(settings.embed[1])
+    fz = make_jax_expr(settings.embed[2])
+    u = jnp.asarray(uv[:,0])
+    v = jnp.asarray(uv[:,1])
+    x0 = jnp.asarray(fx(u, v))
+    y0 = jnp.asarray(fy(u, v))
+    z0 = jnp.asarray(fz(u, v))
+
+    # If any of them is a scalar (shape == ()), broadcast to (N,)
+    if x0.shape == ():
+        x0 = jnp.full_like(u, x0)
+    if y0.shape == ():
+        y0 = jnp.full_like(u, y0)
+    if z0.shape == ():
+        z0 = jnp.full_like(u, z0)
+
+    X0 = jnp.stack([x0, y0, z0], axis=1)  # (N,3)
+
+
+    fixed = jnp.asarray(fixed_flags.astype(bool))
+    def apply_bc(X):
+        # freeze fixed vertices at initial positions
+        return jnp.where(fixed[:,None], X0, X)
+
+    I2 = jnp.eye(2)
+
+    def metric_all(X):
+        # X: (N,3)
+        Xtri = X[tri]  # (F,3,3)
+        r1 = Xtri[:,0,:]; r2 = Xtri[:,1,:]; r3 = Xtri[:,2,:]
+        l23 = jnp.sum((r3-r2)**2, axis=1)
+        l31 = jnp.sum((r1-r3)**2, axis=1)
+        l12 = jnp.sum((r2-r1)**2, axis=1)
+        l2 = jnp.stack([l23,l31,l12], axis=1)  # (F,3)
+        ef = jnp.einsum('fij,fj->fi', Ainv_j, l2)  # (F,3) -> E,F,G
+        Efg = ef
+        a = jnp.stack([
+            jnp.stack([Efg[:,0], Efg[:,1]], axis=1),
+            jnp.stack([Efg[:,1], Efg[:,2]], axis=1),
+        ], axis=1)  # (F,2,2)
+        return a
+
+    def metric_derivatives(a):
+        # least squares using up to 3 neighbors (as in your C++)
+        # duv to neighbors in face-center uv
+        # centers_j: (F,2)
+        nbr = neigh_j  # (F,3)
+        # gather neighbor centers; for invalid (-1) use self center so duv=0 and weight 0
+        nbr_clamped = jnp.where(nbr < 0, jnp.arange(F)[:,None], nbr)
+        c_n = centers_j[nbr_clamped]  # (F,3,2)
+        c0 = centers_j[:,None,:]      # (F,1,2)
+        duv = c_n - c0                # (F,3,2)
+        if settings.periodic_v:
+            dv = duv[:,:,1]
+            dv = (dv + 0.5*settings.v_period) % settings.v_period - 0.5*settings.v_period
+            duv = duv.at[:,:,1].set(dv)
+
+        # neighbor metrics
+        a_n = a[nbr_clamped]          # (F,3,2,2)
+        dA = a_n - a[:,None,:,:]      # (F,3,2,2)
+
+        du = duv[:,:,0]; dv = duv[:,:,1]
+        valid = (nbr >= 0) & ((du*du + dv*dv) > 1e-12)
+        w = valid.astype(jnp.float32)
+
+        A00 = jnp.sum(w * du * du, axis=1)
+        A01 = jnp.sum(w * du * dv, axis=1)
+        A11 = jnp.sum(w * dv * dv, axis=1)
+
+        # B0 = sum( w*du*dA ), B1 = sum( w*dv*dA )
+        B0 = jnp.einsum('fs,fs,fsij->fij', w, du, dA)
+        B1 = jnp.einsum('fs,fs,fsij->fij', w, dv, dA)
+
+        scale = A00 + A11
+        reg = 1e-10 * jnp.where(scale > 1e-30, scale, 1.0)
+        A00r = A00 + reg
+        A11r = A11 + reg
+        det = A00r*A11r - A01*A01
+
+        inv00 = A11r / det
+        inv01 = -A01 / det
+        inv11 = A00r / det
+
+        da_du = inv00[:,None,None]*B0 + inv01[:,None,None]*B1
+        da_dv = inv01[:,None,None]*B0 + inv11[:,None,None]*B1
+
+        # If ns<2 (rank deficient), valid weights will be near 0 -> det small; clamp to zero
+        good = det > 1e-24
+        da_du = jnp.where(good[:,None,None], da_du, 0.0)
+        da_dv = jnp.where(good[:,None,None], da_dv, 0.0)
+        return da_du, da_dv
+
+    def christoffel(a):
+        # returns Gamma[k,i,j] per face (F,2,2,2)
+        a_inv = jnp.linalg.inv(a)
+        da_du, da_dv = metric_derivatives(a)
+        da = jnp.stack([da_du, da_dv], axis=1)  # (F,2,2,2) where da[:,alpha,i,j] = ∂_alpha a_{ij}
+        # compute term T_{l,i,j} = ∂_i a_{j,l} + ∂_j a_{i,l} - ∂_l a_{i,j}
+        # indices: l,i,j in {0,1}
+        # We'll build using explicit formulas (small fixed size) for clarity.
+        T = jnp.zeros((F,2,2,2))
+        for l in range(2):
+            for i_ in range(2):
+                for j_ in range(2):
+                    T = T.at[:,l,i_,j_].set( da[:,i_,j_,l] + da[:,j_,i_,l] - da[:,l,i_,j_] )
+        Gamma = 0.5 * jnp.einsum('fkl,f lij->f kij', a_inv, T)
+        return Gamma
+
+    def stretch_energy(a):
+        abarAdj = adjust2*abar + (1.0-adjust2)*I2
+        invabarAdj = jnp.linalg.inv(abarAdj)
+        tmp = jnp.einsum('fij,fjk->fik', invabarAdj, (a - abarAdj))
+        tr = tmp[:,0,0] + tmp[:,1,1]
+        tr2 = jnp.einsum('fij,fji->f', tmp, tmp)
+        rho = lam*tr*tr + mu*tr2
+        factor = invAdjust2_6 * area_ref * thickness * adjust1
+        return jnp.sum(rho * factor)
+
+    def conn_energy(Gamma):
+        if (eta == 0.0) or (not settings.include_connection):
+            return 0.0
+        abarAdj = adjust2*abar + (1.0-adjust2)*I2
+
+        # elasticity tensor B^{μναβ}
+        # We'll implement contraction directly with einsum by building needed terms.
+        dG = Gamma - gamma_bar  # (F,2,2,2) k,i,j
+
+        # B part: lambdaG * abarAdj_{μν} abarAdj_{αβ} + muG*(abarAdj_{μα} abarAdj_{νβ}+abarAdj_{μβ} abarAdj_{να})
+        # Full contraction:
+        # sum_{μναβλρ} B^{μναβ} dG^{λ}_{μν} dG^{ρ}_{αβ} abarAdj_{λρ}
+        # Use einsum:
+        term1 = lamG * jnp.einsum('fmn,fab,flmn,frab,flr->f', abarAdj, abarAdj, dG, dG, abarAdj)
+        term2a = muG * jnp.einsum('fma,fnb,flmn,frab,flr->f', abarAdj, abarAdj, dG, dG, abarAdj)
+        term2b = muG * jnp.einsum('fmb,fna,flmn,frab,flr->f', abarAdj, abarAdj, dG, dG, abarAdj)
+        result = term1 + term2a + term2b
+
+        eta_eff = eta * adjust3
+        factor = (eta_eff*eta_eff) * thickness * adjust1 * invAdjust2_6 * area_ref
+        return jnp.sum(result * factor)
+
+    def total_energy_flat(x_flat):
+        X = x_flat.reshape((N,3))
+        X = apply_bc(X)
+        a = metric_all(X)
+        E = stretch_energy(a)
+        if settings.include_connection and eta != 0.0:
+            Gamma = christoffel(a)
+            E = E + conn_energy(Gamma)
+        # bending not yet implemented here
+        return E
+
+    E_and_g = jax.value_and_grad(total_energy_flat)
+
+    x0 = np.array(X0).reshape(-1)
+
+    def fun(x):
+        val, g = E_and_g(jnp.asarray(x))
+        return float(val), np.array(g, dtype=float)
+
+    # SciPy callback for logging
+    it = {"k":0}
+    def cb(xk):
+        it["k"] += 1
+        if it["k"] % max(1, settings.save_every) == 0:
+            np.save(os.path.join(out_dir, f"X_iter_{it['k']:06d}.npy"), xk.reshape((N,3)))
+
+    res = minimize(fun, x0, method="L-BFGS-B", jac=True,
+                   options={"maxiter": int(settings.loops), "ftol": 1e-12, "gtol": 1e-8},
+                   callback=cb)
+
+    Xopt = res.x.reshape((N,3))
+    np.save(os.path.join(out_dir, "X_final.npy"), Xopt)
+    with open(os.path.join(out_dir, "result.txt"), "w") as f:
+        f.write(str(res))
+    return res
